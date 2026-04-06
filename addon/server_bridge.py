@@ -33,7 +33,8 @@ def discover_servers():
             pid = meta.get("pid")
             if pid and _pid_alive(pid):
                 sock_file = meta_file.with_suffix(".sock")
-                if sock_file.exists():
+                # Valid if .sock exists OR metadata has a TCP port
+                if sock_file.exists() or "port" in meta:
                     servers.append((meta_file.stem, meta))
         except Exception:
             pass
@@ -47,7 +48,9 @@ def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except (OSError, ProcessLookupError):
+    except (OSError, ProcessLookupError, AttributeError):
+        # On Windows, os.kill(pid, 0) might not be available or behave differently
+        # but modern Python 3.10+ on Windows supports it for process alive check
         return False
 
 
@@ -68,7 +71,8 @@ def _server_label(meta: dict) -> str:
 
 
 class BlenderWeaveClient:
-    """Unix socket client that discovers and connects to MCP servers.
+    """Socket client that discovers and connects to MCP servers.
+    Supports Unix Domain Sockets and TCP fallback for Windows.
 
     Scans ~/.blenderweave/servers/ for available MCP servers.
     Auto-connects if exactly one server found, or connects to a specified one.
@@ -113,23 +117,24 @@ class BlenderWeaveClient:
         print("BlenderWeave client stopped")
 
     def _try_connect(self):
-        """Discover a server and connect via unix socket."""
+        """Discover a server and connect via unix socket or TCP."""
         if not self._running:
             return
         self.state = self.CONNECTING
 
         # Find the server to connect to
-        socket_path = None
+        sid = None
+        meta = None
         if self.server_id:
             # Specific server requested
-            socket_path = SERVERS_DIR / f"{self.server_id}.sock"
             meta_path = SERVERS_DIR / f"{self.server_id}.json"
-            if not socket_path.exists():
+            if not meta_path.exists():
                 self.state = self.DISCONNECTED
                 self._schedule_reconnect()
                 return
             try:
                 meta = json.loads(meta_path.read_text())
+                sid = self.server_id
                 self.server_label = _server_label(meta)
             except Exception:
                 self.server_label = self.server_id
@@ -144,20 +149,29 @@ class BlenderWeaveClient:
             sid, meta = servers[0]
             self.server_id = sid
             self.server_label = _server_label(meta)
-            socket_path = SERVERS_DIR / f"{sid}.sock"
 
         try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(2.0)
-            sock.connect(str(socket_path))
+            port = meta.get("port") if meta else None
+            if port:
+                # TCP Connection (Windows Fallback)
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(2.0)
+                sock.connect(("127.0.0.1", port))
+            else:
+                # Unix Socket Connection
+                socket_path = SERVERS_DIR / f"{sid}.sock"
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(2.0)
+                sock.connect(str(socket_path))
+            
             sock.settimeout(None)
             with self._lock:
                 self.socket = sock
             self.state = self.CONNECTED
-            print(f"BlenderWeave connected to {self.server_label}")
+            print(f"BlenderWeave connected to {self.server_label} ({'TCP' if port else 'Unix'})")
             self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
             self._reader_thread.start()
-        except (ConnectionRefusedError, OSError, socket.timeout) as e:
+        except (ConnectionRefusedError, OSError, socket.timeout, AttributeError) as e:
             self.state = self.DISCONNECTED
             print(f"BlenderWeave connection failed: {e} — retrying in 3s")
             self._schedule_reconnect()

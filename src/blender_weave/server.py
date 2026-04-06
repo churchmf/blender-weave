@@ -45,7 +45,9 @@ class BlenderConnection:
         self._running = False
 
     def start_listener(self):
-        """Start the unix socket listener. Called once at MCP server startup."""
+        """Start the socket listener. Called once at MCP server startup.
+        Uses Unix Domain Sockets where available, falling back to TCP on Windows.
+        """
         if self._running:
             return
         self._running = True
@@ -58,12 +60,29 @@ class BlenderConnection:
 
         # Remove socket file if it exists (shouldn't, but safety)
         if self.socket_path.exists():
-            self.socket_path.unlink()
+            try:
+                self.socket_path.unlink()
+            except Exception:
+                pass
 
-        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        use_tcp = not hasattr(socket, "AF_UNIX")
+        if use_tcp:
+            self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            bind_addr = "127.0.0.1"
+            bind_port = 0 # Let OS pick available port
+        else:
+            self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            bind_addr = str(self.socket_path)
+
         self._listener.settimeout(1.0)
         try:
-            self._listener.bind(str(self.socket_path))
+            if use_tcp:
+                self._listener.bind((bind_addr, bind_port))
+                actual_port = self._listener.getsockname()[1]
+            else:
+                self._listener.bind(bind_addr)
+                actual_port = None
+            
             self._listener.listen(5)
 
             # Write metadata sidecar for addon discovery
@@ -72,13 +91,19 @@ class BlenderConnection:
                 "cwd": os.getcwd(),
                 "started": datetime.now(timezone.utc).isoformat(),
             }
+            if use_tcp:
+                meta["port"] = actual_port
+            
             self.meta_path.write_text(json.dumps(meta, indent=2))
 
             self._listener_thread = threading.Thread(target=self._accept_loop, daemon=True)
             self._listener_thread.start()
-            logger.info(f"Listening on {self.socket_path}")
+            if use_tcp:
+                logger.info(f"Listening on TCP 127.0.0.1:{actual_port} (Fallback for Windows)")
+            else:
+                logger.info(f"Listening on {self.socket_path}")
         except OSError as e:
-            logger.error(f"Failed to listen on {self.socket_path}: {e}")
+            logger.error(f"Failed to listen: {e}")
             self._running = False
 
     @staticmethod
@@ -93,7 +118,10 @@ class BlenderConnection:
                 if pid and not _pid_alive(pid):
                     sock_file = meta_file.with_suffix(".sock")
                     if sock_file.exists():
-                        sock_file.unlink()
+                        try:
+                            sock_file.unlink()
+                        except Exception:
+                            pass
                     meta_file.unlink()
                     logger.info(f"Cleaned up stale server {meta_file.stem} (pid {pid})")
             except Exception:
@@ -240,7 +268,7 @@ def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except (OSError, ProcessLookupError):
+    except (OSError, ProcessLookupError, AttributeError):
         return False
 
 @asynccontextmanager
