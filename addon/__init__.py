@@ -4,10 +4,10 @@ import bpy
 
 
 def _auto_connect():
-    """Auto-connect to MCP server on addon load."""
-    from .server_bridge import BlenderWeaveClient
+    """Start the BlenderWeave TCP server on addon load."""
+    from .server_bridge import BlenderWeaveServer
     if not hasattr(bpy.types, "blenderweave_server") or not bpy.types.blenderweave_server:
-        bpy.types.blenderweave_server = BlenderWeaveClient()
+        bpy.types.blenderweave_server = BlenderWeaveServer()
     bpy.types.blenderweave_server.start()
     bpy.context.scene.blenderweave_server_running = True
     return None  # Don't repeat

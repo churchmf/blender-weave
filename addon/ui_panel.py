@@ -3,6 +3,8 @@ import bpy
 RODIN_FREE_TRIAL_KEY = "k9TcfFoEhNd9cCPP2guHAHHHkctZHIRhZDywZ1euGUXwihbYLpOjQhofby80NJez"
 
 
+_server_discovery_cache = {"servers": [], "last_scan": 0}
+
 class BLENDERWEAVE_PT_Panel(bpy.types.Panel):
     bl_label = "BlenderWeave"
     bl_idname = "BLENDERWEAVE_PT_Panel"
@@ -16,26 +18,15 @@ class BLENDERWEAVE_PT_Panel(bpy.types.Panel):
 
         # Connection controls
         server = getattr(bpy.types, "blenderweave_server", None)
-        if server and server.state == server.CONNECTED:
-            layout.operator("blenderweave.stop_server", text="Disconnect", icon='PAUSE')
-            label = server.server_label or "MCP server"
-            layout.label(text=f"Connected to {label}", icon='CHECKMARK')
-        elif server and server.state == server.CONNECTING:
-            layout.operator("blenderweave.stop_server", text="Cancel", icon='X')
-            layout.label(text="Searching for MCP server...", icon='TIME')
+        if server and server.state == "CONNECTED":
+            layout.operator("blenderweave.stop_server", text="Stop Server", icon='PAUSE')
+            layout.label(text="AI Connected", icon='CHECKMARK')
+        elif server and server.state == "LISTENING":
+            layout.operator("blenderweave.stop_server", text="Stop Server", icon='X')
+            layout.label(text=f"Listening on {server.port}", icon='TIME')
         else:
-            # Show available servers
-            from .server_bridge import discover_servers
-            servers = discover_servers()
-            if not servers:
-                layout.label(text="No MCP server running", icon='ERROR')
-                layout.operator("blenderweave.start_server", text="Retry", icon='FILE_REFRESH')
-            elif len(servers) == 1:
-                layout.operator("blenderweave.start_server", text="Connect", icon='PLAY')
-            else:
-                # Multiple servers — show dropdown
-                layout.prop(scene, "blenderweave_server_choice", text="Server")
-                layout.operator("blenderweave.start_server", text="Connect", icon='PLAY')
+            layout.label(text="Server Offline", icon='ERROR')
+            layout.operator("blenderweave.start_server", text="Start Server", icon='PLAY')
 
         layout.separator()
 
@@ -382,26 +373,18 @@ class BLENDERWEAVE_OT_SetFreeTrialHyper3DAPIKey(bpy.types.Operator):
 
 class BLENDERWEAVE_OT_StartServer(bpy.types.Operator):
     bl_idname = "blenderweave.start_server"
-    bl_label = "Connect"
-    bl_description = "Connect to a BlenderWeave MCP server"
+    bl_label = "Start Server"
+    bl_description = "Start the BlenderWeave TCP server (port 6000)"
 
     def execute(self, context):
-        from .server_bridge import BlenderWeaveClient, discover_servers
+        from .server_bridge import BlenderWeaveServer
         scene = context.scene
 
-        # Determine which server to connect to
-        server_id = None
-        servers = discover_servers()
-        if len(servers) > 1:
-            choice = scene.blenderweave_server_choice
-            if choice and choice != "NONE":
-                server_id = choice
-
-        # Stop existing client if any
+        # Stop existing server if any
         if hasattr(bpy.types, "blenderweave_server") and bpy.types.blenderweave_server:
             bpy.types.blenderweave_server.stop()
 
-        bpy.types.blenderweave_server = BlenderWeaveClient(server_id=server_id)
+        bpy.types.blenderweave_server = BlenderWeaveServer()
         bpy.types.blenderweave_server.start()
         scene.blenderweave_server_running = True
         return {'FINISHED'}
@@ -409,8 +392,8 @@ class BLENDERWEAVE_OT_StartServer(bpy.types.Operator):
 
 class BLENDERWEAVE_OT_StopServer(bpy.types.Operator):
     bl_idname = "blenderweave.stop_server"
-    bl_label = "Disconnect"
-    bl_description = "Disconnect from the BlenderWeave MCP server"
+    bl_label = "Stop Server"
+    bl_description = "Stop the BlenderWeave TCP server"
 
     def execute(self, context):
         scene = context.scene

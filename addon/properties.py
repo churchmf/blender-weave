@@ -2,28 +2,6 @@ import bpy
 from bpy.props import IntProperty, BoolProperty, FloatProperty, StringProperty, EnumProperty
 
 
-# Cache for dynamic enum to prevent garbage collection issues
-_server_enum_cache = [("NONE", "No servers", "No MCP servers found")]
-
-
-def _get_server_items(self, context):
-    """Dynamic enum callback — discovers available MCP servers."""
-    global _server_enum_cache
-    try:
-        from .server_bridge import discover_servers, _server_label
-        servers = discover_servers()
-        if not servers:
-            _server_enum_cache = [("NONE", "No servers found", "Start an AI client with BlenderWeave")]
-        else:
-            _server_enum_cache = [
-                (sid, _server_label(meta), f"PID {meta.get('pid', '?')} — {meta.get('cwd', '')}")
-                for sid, meta in servers
-            ]
-    except Exception:
-        _server_enum_cache = [("NONE", "Discovery error", "Could not scan for servers")]
-    return _server_enum_cache
-
-
 def register_properties():
     bpy.types.Scene.blenderweave_panel_tab = EnumProperty(
         name="Panel Tab",
@@ -34,15 +12,14 @@ def register_properties():
         default="CORE",
     )
 
-    bpy.types.Scene.blenderweave_server_choice = EnumProperty(
-        name="Server",
-        description="Available MCP servers",
-        items=_get_server_items,
-    )
-
     bpy.types.Scene.blenderweave_server_running = BoolProperty(
         name="Server Running",
         default=False
+    )
+
+    bpy.types.Scene.blenderweave_status_msg = StringProperty(
+        name="Status Message",
+        default="Ready"
     )
 
     bpy.types.Scene.blenderweave_use_polyhaven = BoolProperty(

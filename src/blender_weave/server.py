@@ -27,212 +27,147 @@ SERVERS_DIR = Path.home() / ".blenderweave" / "servers"
 
 
 class BlenderConnection:
-    """Unix socket listener that accepts connections from Blender addon clients.
+    """TCP client that connects to the persistent Blender addon server.
 
-    Creates a socket at ~/.blenderweave/servers/{id}.sock with a JSON sidecar
-    for discovery. Blender addons scan the directory and connect automatically.
-    Survives Blender restarts without MCP server restart.
+    Inverts the previous logic: 
+    - Blender is the SERVER (persistent, port 6000).
+    - MCP is the CLIENT (can be ephemeral).
     """
 
-    def __init__(self):
-        self.server_id = uuid.uuid4().hex[:12]
-        self.socket_path = SERVERS_DIR / f"{self.server_id}.sock"
-        self.meta_path = SERVERS_DIR / f"{self.server_id}.json"
+    def __init__(self, host="127.0.0.1", port=6000):
+        self.host = host
+        self.port = port
         self.client_sock: socket.socket = None
-        self._listener: socket.socket = None
-        self._listener_thread: threading.Thread = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._running = False
 
     def start_listener(self):
-        """Start the unix socket listener. Called once at MCP server startup."""
-        if self._running:
-            return
+        """No-op in client mode, but kept for compatibility with lifespan."""
         self._running = True
-
-        # Ensure directory exists
-        SERVERS_DIR.mkdir(parents=True, exist_ok=True)
-
-        # Clean up stale sockets from dead processes
-        self._cleanup_stale_servers()
-
-        # Remove socket file if it exists (shouldn't, but safety)
-        if self.socket_path.exists():
-            self.socket_path.unlink()
-
-        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._listener.settimeout(1.0)
-        try:
-            self._listener.bind(str(self.socket_path))
-            self._listener.listen(5)
-
-            # Write metadata sidecar for addon discovery
-            meta = {
-                "pid": os.getpid(),
-                "cwd": os.getcwd(),
-                "started": datetime.now(timezone.utc).isoformat(),
-            }
-            self.meta_path.write_text(json.dumps(meta, indent=2))
-
-            self._listener_thread = threading.Thread(target=self._accept_loop, daemon=True)
-            self._listener_thread.start()
-            logger.info(f"Listening on {self.socket_path}")
-        except OSError as e:
-            logger.error(f"Failed to listen on {self.socket_path}: {e}")
-            self._running = False
-
-    @staticmethod
-    def _cleanup_stale_servers():
-        """Remove socket/meta files from dead processes."""
-        if not SERVERS_DIR.exists():
-            return
-        for meta_file in SERVERS_DIR.glob("*.json"):
-            try:
-                meta = json.loads(meta_file.read_text())
-                pid = meta.get("pid")
-                if pid and not _pid_alive(pid):
-                    sock_file = meta_file.with_suffix(".sock")
-                    if sock_file.exists():
-                        sock_file.unlink()
-                    meta_file.unlink()
-                    logger.info(f"Cleaned up stale server {meta_file.stem} (pid {pid})")
-            except Exception:
-                pass
-
-    def _accept_loop(self):
-        """Accept incoming Blender addon connections."""
-        while self._running:
-            try:
-                client, _ = self._listener.accept()
-                # Swap socket outside lock to avoid blocking on close()
-                old_sock = None
-                with self._lock:
-                    old_sock = self.client_sock
-                    self.client_sock = client
-                if old_sock:
-                    try:
-                        old_sock.close()
-                    except Exception:
-                        pass
-                logger.info("Blender connected")
-            except socket.timeout:
-                continue
-            except OSError as e:
-                if self._running:
-                    logger.debug(f"Accept error: {e}")
-                    time.sleep(0.5)
+        logger.info(f"BlenderWeave: Client mode active (connecting to {self.host}:{self.port})")
 
     def stop_listener(self):
-        """Stop the listener and clean up socket files."""
+        """Close the connection."""
         self._running = False
-        if self._listener:
-            try:
-                self._listener.close()
-            except Exception:
-                pass
-            self._listener = None
-        if self._listener_thread:
-            try:
-                self._listener_thread.join(timeout=2.0)
-            except Exception:
-                pass
-            self._listener_thread = None
         with self._lock:
             if self.client_sock:
                 try:
+                    logger.info("BlenderWeave: Closing client socket")
                     self.client_sock.close()
                 except Exception:
                     pass
                 self.client_sock = None
-        # Clean up files
-        for f in (self.socket_path, self.meta_path):
-            try:
-                if f.exists():
-                    f.unlink()
-            except Exception:
-                pass
 
     def connect(self) -> bool:
-        """Check if a Blender client is connected."""
-        with self._lock:
-            return self.client_sock is not None
-
-    def disconnect(self):
-        """Drop the current Blender client connection."""
+        """Ensure we are connected to Blender."""
         with self._lock:
             if self.client_sock:
+                # Check if socket is still alive by doing a non-blocking peek
                 try:
-                    self.client_sock.close()
-                except Exception:
-                    pass
-                self.client_sock = None
+                    self.client_sock.setblocking(False)
+                    data = self.client_sock.recv(1, socket.MSG_PEEK)
+                    self.client_sock.setblocking(True)
+                    if data == b'': # Connection closed
+                        logger.info("BlenderWeave: Peek detected closed socket")
+                        self.client_sock = None
+                    else:
+                        return True # Still alive
+                except (BlockingIOError, socket.error):
+                    self.client_sock.setblocking(True)
+                    return True # Still alive (or would block)
+            
+            try:
+                start_time = time.perf_counter()
+                logger.info(f"BlenderWeave: Connecting to Blender at {self.host}:{self.port}...")
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(10.0) # 10s connection timeout
+                sock.connect((self.host, self.port))
+                sock.settimeout(None)
+                self.client_sock = sock
+                logger.info(f"BlenderWeave: Connected to Blender in {(time.perf_counter() - start_time)*1000:.2f}ms")
+                return True
+            except Exception as e:
+                logger.error(f"BlenderWeave: Failed to connect to Blender at {self.host}:{self.port}: {e}")
+                return False
+
+    def disconnect(self):
+        """Drop the connection."""
+        self.stop_listener()
 
     def _get_sock(self):
-        """Get the current client socket or raise."""
-        with self._lock:
-            sock = self.client_sock
-        if not sock:
-            raise ConnectionError("No Blender connected")
-        return sock
+        """Get or create connection."""
+        if not self.connect():
+            raise ConnectionError(f"Could not connect to Blender on {self.host}:{self.port}. Ensure Blender is open, the BlenderWeave addon is installed, and 'Start Server' has been clicked in the panel.")
+        return self.client_sock
 
     @staticmethod
     def _recv_exact(sock, n):
         """Read exactly n bytes from sock."""
         buf = b''
         while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                raise ConnectionError("Blender disconnected while reading")
-            buf += chunk
+            try:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise ConnectionError("Blender disconnected")
+                buf += chunk
+            except socket.timeout:
+                logger.warning(f"BlenderWeave: recv_exact({n}) timed out halfway (got {len(buf)} bytes)")
+                raise
         return buf
 
-    def _send_and_receive(self, command: dict) -> Dict[str, Any]:
-        """Send a command and receive the parsed response."""
-        sock = self._get_sock()
+    def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+        """Send a command to Blender and wait for response."""
+        start_all = time.perf_counter()
+        command = {"type": command_type, "params": params or {}}
         payload = json.dumps(command).encode('utf-8')
         header = struct.pack('>I', len(payload))
-        sock.sendall(header + payload)
-        sock.settimeout(600.0)
-        resp_header = self._recv_exact(sock, 4)
-        msg_len = struct.unpack('>I', resp_header)[0]
-        data = self._recv_exact(sock, msg_len)
-        response = json.loads(data.decode('utf-8'))
-        if response.get("status") == "error":
-            raise Exception(response.get("message", "Unknown error from Blender"))
-        return response.get("result", {})
-
-    # Commands that must NEVER be retried
-    NO_RETRY = {
-        "create_trellis2_job", "create_hunyuan_job", "create_rodin_job",
-        "download_polyhaven_asset", "download_sketchfab_model",
-        "import_generated_asset", "import_generated_asset_hunyuan",
-    }
-
-    def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """Send a command to the connected Blender client."""
-        if not self.connect():
-            raise ConnectionError("No Blender connected. Open Blender — the addon will connect automatically.")
-
-        command = {"type": command_type, "params": params or {}}
-
-        try:
-            logger.info(f"Sending: {command_type}")
-            return self._send_and_receive(command)
-        except (ConnectionError, BrokenPipeError, ConnectionResetError, OSError) as e:
-            logger.warning(f"Blender connection lost ({e})")
-            self.disconnect()
-            if command_type in self.NO_RETRY:
-                raise Exception(f"Connection lost during {command_type}. Check Blender.")
-            raise Exception("Blender disconnected. It will reconnect automatically when restarted.")
-        except socket.timeout:
-            logger.error("Timeout waiting for Blender response")
-            raise Exception("Timeout waiting for Blender response — try simplifying your request")
-        except json.JSONDecodeError as e:
-            raise Exception(f"Invalid response from Blender: {e}")
-        except Exception as e:
-            logger.error(f"Communication error: {e}")
-            self.disconnect()
-            raise Exception(f"Communication error with Blender: {e}")
+        
+        logger.info(f"BlenderWeave: Preparing to send '{command_type}' ({len(payload)} bytes)")
+        
+        with self._lock:
+            try:
+                sock = self._get_sock()
+                
+                # Time the send
+                t0 = time.perf_counter()
+                sock.settimeout(30.0) # 30s timeout for individual operations
+                logger.info(f"BlenderWeave: Sending data for '{command_type}'...")
+                sock.sendall(header + payload)
+                t1 = time.perf_counter()
+                logger.info(f"BlenderWeave: Data for '{command_type}' sent in {(t1-t0)*1000:.2f}ms")
+                
+                # Time the response wait
+                logger.info(f"BlenderWeave: Waiting for response header for '{command_type}'...")
+                resp_header = self._recv_exact(sock, 4)
+                msg_len = struct.unpack('>I', resp_header)[0]
+                logger.info(f"BlenderWeave: Expected response length: {msg_len}")
+                
+                data = self._recv_exact(sock, msg_len)
+                t2 = time.perf_counter()
+                logger.info(f"BlenderWeave: Received response ({len(data)} bytes) for '{command_type}' in {(t2-t1)*1000:.2f}ms")
+                
+                sock.settimeout(None)
+                
+                response = json.loads(data.decode('utf-8'))
+                
+                total_ms = (time.perf_counter() - start_all) * 1000
+                logger.info(f"Total time for '{command_type}': {total_ms:.2f}ms")
+                
+                if response.get("status") == "error":
+                    logger.error(f"BlenderWeave: Blender returned error for '{command_type}': {response.get('message')}")
+                    raise Exception(response.get("message", "Unknown error from Blender"))
+                return response.get("result", {})
+            except (ConnectionError, socket.error, socket.timeout) as e:
+                logger.error(f"BlenderWeave: Communication error during '{command_type}': {type(e).__name__}: {e}")
+                if self.client_sock:
+                    try: self.client_sock.close()
+                    except: pass
+                    self.client_sock = None
+                
+                if isinstance(e, socket.timeout):
+                    raise Exception(f"Blender request timed out after 30s during '{command_type}'")
+                raise ConnectionError(f"Blender connection lost: {e}")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -240,7 +175,7 @@ def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except (OSError, ProcessLookupError):
+    except (OSError, ProcessLookupError, AttributeError):
         return False
 
 @asynccontextmanager
@@ -250,13 +185,13 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 
     _blender_connection = BlenderConnection()
     _blender_connection.start_listener()
-    logger.info("BlenderWeave server started — waiting for Blender to connect")
+    logger.info("BlenderWeave server started — connecting to persistent Blender server on port 6000")
 
     try:
         yield {}
     finally:
         if _blender_connection:
-            logger.info("Shutting down BlenderWeave listener")
+            logger.info("Shutting down BlenderWeave client")
             _blender_connection.stop_listener()
             _blender_connection = None
         logger.info("BlenderWeave server shut down")
@@ -273,22 +208,36 @@ mcp = FastMCP(
 _blender_connection = None
 
 def get_blender_connection():
-    """Get the BlenderConnection listener.
+    """Get the BlenderConnection client.
 
-    The listener is created at MCP server startup. Blender addons discover
-    the unix socket and connect automatically. This function verifies a
-    client is connected.
+    The client is created at MCP server startup and connects to the
+    persistent Blender server on 127.0.0.1:6000.
     """
     global _blender_connection
 
     if _blender_connection is None:
-        raise Exception("BlenderWeave server not started. Restart the MCP server.")
-
-    if not _blender_connection.connect():
-        raise Exception("No Blender connected. Open Blender and enable the BlenderWeave addon — it will connect automatically.")
+        # Fallback for resources that might be called outside lifespan?
+        # FastMCP lifespan is usually reliable, but safety first.
+        _blender_connection = BlenderConnection()
 
     return _blender_connection
 
+
+@mcp.tool()
+def get_blender_status(ctx: Context) -> str:
+    """Check the status of the connection to Blender."""
+    try:
+        # Perform a real end-to-end ping to verify the pipeline
+        conn = get_blender_connection()
+        res = _send_and_return("ping", {})
+        if isinstance(res, str) and res.startswith("Error"):
+            return res
+        
+        # Result should be JSON from _send_and_return
+        data = json.loads(res)
+        return f"Connected to Blender {data.get('blender_version')} on {conn.host}:{conn.port}. End-to-end communication active."
+    except Exception as e:
+        return f"NOT CONNECTED. Ensure Blender is open, the BlenderWeave addon is installed, and 'Start Server' has been clicked in the panel. Error: {e}"
 
 @mcp.tool()
 def get_scene_info(ctx: Context) -> str:
@@ -1475,8 +1424,14 @@ def _send_and_return(command: str, params: dict, formatter=None):
         params: Command parameters dict
         formatter: Optional callable(result_dict) -> str for custom formatting
     """
+    logger.info(f"BlenderWeave: Executing tool '{command}'")
     blender = get_blender_connection()
-    result = blender.send_command(command, params)
+    try:
+        result = blender.send_command(command, params)
+        logger.info(f"BlenderWeave: Tool '{command}' returned successfully")
+    except Exception as e:
+        logger.error(f"BlenderWeave: Tool '{command}' failed: {e}")
+        return f"Error: {e}"
 
     # Extract auto-feedback fields before formatting
     auto_perception = None
@@ -1486,9 +1441,17 @@ def _send_and_return(command: str, params: dict, formatter=None):
         auto_perception = result.pop("_auto_perception", None)
         auto_thumbnail = result.pop("_auto_thumbnail", None)
         auto_delta = result.pop("_auto_delta", None)
+        if auto_perception:
+            logger.debug(f"BlenderWeave: Received auto-perception for '{command}'")
+        if auto_delta:
+            logger.debug(f"BlenderWeave: Received auto-delta for '{command}'")
 
     # Format result text
-    text = formatter(result) if formatter else json.dumps(result, indent=2)
+    try:
+        text = formatter(result) if formatter else json.dumps(result, indent=2)
+    except Exception as e:
+        logger.error(f"BlenderWeave: Formatting error for '{command}': {e}")
+        text = f"Result received but formatting failed: {e}\nRaw result: {result}"
 
     # Append delta + perception as DSL text if available
     if auto_delta or auto_perception:
@@ -1505,8 +1468,10 @@ def _send_and_return(command: str, params: dict, formatter=None):
     if auto_thumbnail:
         try:
             img = Image(data=base64.b64decode(auto_thumbnail), format="jpeg")
+            logger.debug(f"BlenderWeave: Returning result with thumbnail for '{command}'")
             return [img, text]
-        except Exception:
+        except Exception as e:
+            logger.warning(f"BlenderWeave: Failed to decode thumbnail for '{command}': {e}")
             pass
 
     return text
